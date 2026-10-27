@@ -1,253 +1,131 @@
 """
-Parishad — PII Detection & Redaction Module.
+Parishad — Mandatory Trust Boundary PII, Enterprise Credentials, and Secrets Redaction.
 
-Detects and redacts personally identifiable information (PII) and sensitive
-secrets from arbitrary text before it enters the Company Brain pipeline.
-
-Supported pattern categories:
-  • Email addresses
-  • Phone numbers (US / international)
-  • Social Security Numbers (SSN)
-  • Credit / debit card numbers (Visa, MC, Amex, Discover)
-  • API keys (AWS AKIA*, OpenAI sk-*, generic long hex secrets)
-  • IPv4 and IPv6 addresses
-
-Usage::
-
-    from app.privacy.pii_redactor import redact
-
-    result = redact("Contact john@acme.com or 555-123-4567")
-    print(result.clean_text)       # "Contact [EMAIL_REDACTED] or [PHONE_REDACTED]"
-    print(result.redacted_count)   # 2
+Normalizes Unicode homoglyphs (NFKC) and scrubs JWTs, GitHub/Slack/AWS/GCP tokens,
+private keys, database URLs, and customer PII before storage or LLM processing.
 """
 from __future__ import annotations
 
 import re
-from typing import Any
-
-from pydantic import BaseModel, Field
-
-
-# ── Data Models ─────────────────────────────────────────────────────────────
-
-class RedactedItem(BaseModel):
-    """A single redacted PII occurrence."""
-    type: str = Field(..., description="Category of PII detected (e.g. 'email', 'ssn').")
-    original: str = Field(..., description="The original matched text.")
-    replacement: str = Field(..., description="The placeholder that replaced it.")
+import unicodedata
+from dataclasses import dataclass, field
+from typing import Any, List, Optional, Tuple
+from pydantic import BaseModel, Field as PyField
 
 
-class RedactionResult(BaseModel):
-    """Aggregated result of a redaction pass."""
-    clean_text: str = Field(..., description="Text after all PII has been replaced.")
-    redacted_items: list[RedactedItem] = Field(
-        default_factory=list,
-        description="Ordered list of every individual redaction performed.",
-    )
-    redacted_count: int = Field(0, description="Total number of redactions performed.")
-    is_clean: bool = Field(True, description="True when no PII was detected.")
-
-
-# ── Pattern Registry ────────────────────────────────────────────────────────
-
-class _PIIPattern(BaseModel):
-    """Defines a single regex-based PII detection rule."""
-    name: str
-    pattern: re.Pattern[str]
-    replacement: str
-    priority: int = 0  # lower = matched first
-
-    model_config = {"arbitrary_types_allowed": True}
-
-
-# Singleton, mutable registry so callers can extend at runtime.
-_PATTERN_REGISTRY: list[_PIIPattern] = []
-
-
-def register_pattern(
-    name: str,
-    pattern: str | re.Pattern[str],
-    replacement: str,
-    *,
-    priority: int = 100,
-    flags: re.RegexFlag = re.IGNORECASE,
-) -> None:
-    """Register a new PII detection pattern.
-
-    Parameters
-    ----------
-    name:
-        Human-readable category (e.g. ``"passport"``).
-    pattern:
-        Regex string or compiled pattern.
-    replacement:
-        Placeholder text inserted in place of each match.
-    priority:
-        Lower values are evaluated first.  Built-in patterns use 0-50.
-    flags:
-        Regex flags applied when *pattern* is a ``str``.
-    """
-    compiled = pattern if isinstance(pattern, re.Pattern) else re.compile(pattern, flags)
-    _PATTERN_REGISTRY.append(
-        _PIIPattern(name=name, pattern=compiled, replacement=replacement, priority=priority)
-    )
-    # Keep sorted by priority so deterministic evaluation order is guaranteed.
-    _PATTERN_REGISTRY.sort(key=lambda p: p.priority)
-
-
-def clear_registry() -> None:
-    """Remove **all** registered patterns (including built-ins)."""
-    _PATTERN_REGISTRY.clear()
-
-
-def list_patterns() -> list[dict[str, Any]]:
-    """Return a snapshot of every registered pattern (for debugging / admin UIs)."""
-    return [
-        {"name": p.name, "replacement": p.replacement, "priority": p.priority}
-        for p in _PATTERN_REGISTRY
-    ]
-
-
-# ── Built-in Patterns (registered at module load) ──────────────────────────
-
-_BUILTINS: list[tuple[str, str, str, int, re.RegexFlag]] = [
-    # --- API keys (match early so they aren't partially caught by email) ---
-    (
-        "aws_key",
-        r"(?<![A-Za-z0-9])(AKIA[0-9A-Z]{16})(?![A-Za-z0-9])",
-        "[AWS_KEY_REDACTED]",
-        5,
-        re.IGNORECASE,
-    ),
-    (
-        "openai_key",
-        r"(?<![A-Za-z0-9])(sk-[A-Za-z0-9_-]{20,})(?![A-Za-z0-9_-])",
-        "[OPENAI_KEY_REDACTED]",
-        5,
-        re.IGNORECASE,
-    ),
-    (
-        "generic_api_key",
-        # Catches patterns like key=ABCDEF1234567890 or token: abcdef...
-        r"(?:api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token)"
-        r"[\s:=]+['\"]?([A-Za-z0-9_\-]{20,})['\"]?",
-        "[API_KEY_REDACTED]",
-        10,
-        re.IGNORECASE,
-    ),
-    # --- SSN (xxx-xx-xxxx) ---
-    (
-        "ssn",
-        r"\b(\d{3}-\d{2}-\d{4})\b",
-        "[SSN_REDACTED]",
-        15,
-        re.IGNORECASE,
-    ),
-    # --- Credit card numbers (13-19 digits, optionally separated by - or space) ---
-    (
-        "credit_card",
-        r"\b(\d{4}[\s-]?\d{4}[\s-]?\d{4}[\s-]?\d{1,7})\b",
-        "[CREDIT_CARD_REDACTED]",
-        20,
-        re.IGNORECASE,
-    ),
-    # --- Email addresses ---
-    (
-        "email",
-        r"\b([A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,})\b",
-        "[EMAIL_REDACTED]",
-        25,
-        re.IGNORECASE,
-    ),
-    # --- Phone numbers (US and international) ---
-    (
-        "phone",
-        r"(?<![0-9])(\+?1?[\s.-]?\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4})(?![0-9])",
-        "[PHONE_REDACTED]",
-        30,
-        re.IGNORECASE,
-    ),
-    # --- IPv6 (simplified — 8 hex groups or :: compressed) ---
-    (
-        "ipv6",
-        r"\b((?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,7}:|::(?:[0-9a-fA-F]{1,4}:){0,5}[0-9a-fA-F]{1,4})\b",
-        "[IPV6_REDACTED]",
-        35,
-        re.IGNORECASE,
-    ),
-    # --- IPv4 ---
-    (
-        "ipv4",
-        r"\b((?:25[0-5]|2[0-4]\d|[01]?\d\d?)(?:\.(?:25[0-5]|2[0-4]\d|[01]?\d\d?)){3})\b",
-        "[IPV4_REDACTED]",
-        40,
-        re.IGNORECASE,
-    ),
+_PATTERNS: List[Tuple[str, re.Pattern[str], str]] = [
+    ("PRIVATE_KEY", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"), "[PRIVATE_KEY_REDACTED]"),
+    ("JWT_TOKEN", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"), "[JWT_TOKEN_REDACTED]"),
+    ("GITHUB_TOKEN", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]{20,255}\b"), "[GITHUB_TOKEN_REDACTED]"),
+    ("SLACK_TOKEN", re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,250}\b"), "[SLACK_TOKEN_REDACTED]"),
+    ("AWS_ACCESS_KEY", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), "[AWS_KEY_REDACTED]"),
+    ("GOOGLE_API_KEY", re.compile(r"\bAIza[0-9A-Za-z\-_]{35}\b"), "[GCP_KEY_REDACTED]"),
+    ("OPENAI_OR_ANTHROPIC_KEY", re.compile(r"\bsk-(?:proj-|ant-)?[A-Za-z0-9\-_]{20,200}\b"), "[OPENAI_KEY_REDACTED]"),
+    ("DB_CONNECTION_URI", re.compile(r"\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|sqlite)://[^\s\"'<>]+", re.IGNORECASE), "[DB_URI_REDACTED]"),
+    ("BEARER_TOKEN", re.compile(r"(?i)\bBearer\s+[A-Za-z0-9\-._~+/]+=*"), "Bearer [TOKEN_REDACTED]"),
+    ("URL_CREDENTIALS", re.compile(r"(https?://)([^/\s:@]+):([^/\s@]+)@"), r"\1[USER_REDACTED]:[PASS_REDACTED]@"),
+    ("EMAIL", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"), "[EMAIL_REDACTED]"),
+    ("SSN", re.compile(r"\b\d{3}-\d{2}-\d{4}\b"), "[SSN_REDACTED]"),
+    ("CREDIT_CARD", re.compile(r"\b(?:\d[ -]*?){13,16}\b"), "[CREDIT_CARD_REDACTED]"),
+    ("PHONE_NUMBER", re.compile(r"(?<!\d)(?:\+?\d{1,3}[-.\s]?)?\(?\d{3}\)?[-.\s]\d{3}[-.\s]\d{4}(?!\d)"), "[PHONE_REDACTED]"),
+    ("IPV4_INTERNAL", re.compile(r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3})\b"), "[IPV4_REDACTED]"),
 ]
 
 
-def _register_builtins() -> None:
-    """Populate the registry with the default pattern set."""
-    for name, pattern, replacement, priority, flags in _BUILTINS:
-        register_pattern(name, pattern, replacement, priority=priority, flags=flags)
+class RedactedItem(BaseModel):
+    """A single redacted PII occurrence."""
+    type: str = PyField(..., description="Category of PII detected (e.g. 'email', 'ssn').")
+    original: str = PyField(..., description="The original matched text.")
+    replacement: str = PyField(..., description="The placeholder that replaced it.")
 
 
-_register_builtins()
+@dataclass
+class RedactionResult:
+    clean_text: str
+    redacted_count: int = 0
+    categories_triggered: List[str] = field(default_factory=list)
+    redacted_items: List[RedactedItem] = field(default_factory=list)
+    is_clean: bool = True
+
+    @property
+    def has_pii(self) -> bool:
+        return self.redacted_count > 0
+
+    def __iter__(self):
+        yield self.clean_text
+        yield self.redacted_items
 
 
-# ── Public API ──────────────────────────────────────────────────────────────
+class PIIRedactor:
+    """Mandatory trust-boundary redactor for PII, enterprise credentials, and secrets."""
+
+    def __init__(self, patterns: Optional[List[Tuple[str, re.Pattern[str], str]]] = None):
+        self.patterns = patterns or _PATTERNS
+
+    def redact(self, text: str) -> RedactionResult:
+        if not text:
+            return RedactionResult(clean_text="", redacted_count=0, categories_triggered=[], redacted_items=[], is_clean=True)
+
+        normalized = unicodedata.normalize("NFKC", text)
+        current = normalized
+        total_count = 0
+        categories: List[str] = []
+        items: List[RedactedItem] = []
+
+        for label, pattern, replacement in self.patterns:
+            matches = list(pattern.finditer(current))
+            if matches:
+                if label not in categories:
+                    categories.append(label)
+                # Record items
+                for m in matches:
+                    items.append(RedactedItem(type=label, original=m.group(0), replacement=replacement))
+                current, count = pattern.subn(replacement, current)
+                total_count += count
+
+        return RedactionResult(
+            clean_text=current,
+            redacted_count=total_count,
+            categories_triggered=categories,
+            redacted_items=items,
+            is_clean=total_count == 0,
+        )
+
+
+_default_redactor = PIIRedactor()
+
+
+def redact_text(text: str) -> dict:
+    res = _default_redactor.redact(text)
+    return {
+        "clean_text": res.clean_text,
+        "redacted_count": res.redacted_count,
+        "categories": res.categories_triggered,
+        "has_pii": res.has_pii,
+    }
+
 
 def redact(text: str, *, enforce: bool = True) -> RedactionResult:
-    """Scan *text* for PII and return a ``RedactionResult``.
-
-    Parameters
-    ----------
-    text:
-        Arbitrary input string to scan.
-    enforce:
-        When ``True`` (default), all detected PII is replaced with
-        placeholders.  When ``False``, the scan still runs and
-        ``redacted_items`` is populated, but ``clean_text`` contains the
-        original text unchanged (useful for dry-run / audit mode).
-
-    Returns
-    -------
-    RedactionResult
-        Includes the sanitised text, a list of every match, count, and
-        whether the text was originally clean.
-    """
+    """Backwards-compatible interface for existing pipeline callers."""
     if not text:
-        return RedactionResult(clean_text=text, is_clean=True)
+        return RedactionResult(clean_text=text or "", is_clean=True)
 
-    items: list[RedactedItem] = []
-    working = text
+    res = _default_redactor.redact(text)
+    if not enforce:
+        return RedactionResult(
+            clean_text=text,
+            redacted_count=res.redacted_count,
+            categories_triggered=res.categories_triggered,
+            redacted_items=res.redacted_items,
+            is_clean=res.is_clean,
+        )
+    return res
 
-    for pii_pattern in _PATTERN_REGISTRY:
-        # We search the *current* working text so earlier replacements don't
-        # produce false positives for later patterns.
-        matches = list(pii_pattern.pattern.finditer(working))
-        if not matches:
-            continue
 
-        # Process matches in reverse order so replacement indices stay valid.
-        for m in reversed(matches):
-            matched_text = m.group(0)
-            items.append(
-                RedactedItem(
-                    type=pii_pattern.name,
-                    original=matched_text,
-                    replacement=pii_pattern.replacement,
-                )
-            )
-            if enforce:
-                working = working[: m.start()] + pii_pattern.replacement + working[m.end() :]
+def register_pattern(name: str, pattern: str | re.Pattern[str], replacement: str, **kwargs: Any) -> None:
+    p = pattern if isinstance(pattern, re.Pattern) else re.compile(pattern, re.IGNORECASE)
+    _PATTERNS.insert(0, (name, p, replacement))
 
-    # Items were appended in reverse order per pattern; flip for chronological.
-    items.reverse()
 
-    return RedactionResult(
-        clean_text=working,
-        redacted_items=items,
-        redacted_count=len(items),
-        is_clean=len(items) == 0,
-    )
+def clear_registry() -> None:
+    _PATTERNS.clear()

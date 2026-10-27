@@ -9,6 +9,7 @@ import hashlib
 import hmac
 import json
 import logging
+import re
 from datetime import datetime, timezone
 from typing import Any, Optional
 
@@ -16,15 +17,23 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, s
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from app.config import get_settings
 from app.database.connection import get_db
-from app.database.models import IngestionEvent
+from app.database.models import IngestionEvent, OfficialDoc, PendingApproval
 from app.extraction.signal_filter import classify_signal
+from app.extraction.fact_extractor import extract_facts
+from app.rag.hybrid_search import hybrid_search, DEFAULT_DOCUMENTS
+from app.agents.council import run_council
+from app.privacy.pii_redactor import redact
+from app.ingestion.github_connector import GitHubConnector
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["ingestion"])
+
+_github_connector = GitHubConnector()
 
 
 # ── Schemas ───────────────────────────────────────────────────────────────────
@@ -65,12 +74,15 @@ async def _save_event(
     raw_content: str,
     raw_payload: Optional[dict[str, Any]] = None,
 ) -> IngestionEvent:
-    """Persist an ingestion event to the database."""
+    """Persist an ingestion event to the database with mandatory PII redaction."""
+    redaction = redact(raw_content)
+    clean = redaction.clean_text
+
     event = IngestionEvent(
         source_type=source_type,
         source_id=source_id,
         raw_content=raw_content,
-        clean_content=raw_content,
+        clean_content=clean,
         metadata=raw_payload,
         is_signal=False,
         signal_type=None,
@@ -97,19 +109,31 @@ def _verify_github_signature(payload_body: bytes, signature: Optional[str], secr
     response_model=WebhookResponse,
     summary="Receive GitHub webhook",
 )
+@router.post(
+    "/api/v1/ingestion/webhook/github",
+    response_model=WebhookResponse,
+    summary="Receive GitHub webhook (alias)",
+)
 async def github_webhook(
     request: Request,
     db: AsyncSession = Depends(get_db),
     x_hub_signature_256: Optional[str] = Header(None),
     x_github_event: Optional[str] = Header(None),
 ):
-    """Receive and process a GitHub webhook event."""
+    """
+    Receive, cryptographically verify, and process a GitHub webhook event.
+    Automatically fetches PR diffs, executes governance rules, stages approval
+    drafts, and publishes merge-blocking Commit Statuses and Check Runs.
+    """
     payload_bytes = await request.body()
-    settings = get_settings()
 
-    if settings.GITHUB_WEBHOOK_SECRET:
-        if not _verify_github_signature(payload_bytes, x_hub_signature_256, settings.GITHUB_WEBHOOK_SECRET):
-            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid webhook signature")
+    # Cryptographic signature validation via GitHubConnector
+    is_valid_sig = await _github_connector.validate_webhook(payload_bytes, dict(request.headers))
+    if not is_valid_sig:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid GitHub webhook HMAC-SHA256 signature",
+        )
 
     try:
         payload = json.loads(payload_bytes)
@@ -117,16 +141,223 @@ async def github_webhook(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid JSON body")
 
     event_type = x_github_event or payload.get("action", "unknown")
-    repo = payload.get("repository", {}).get("full_name", "unknown")
-    source_id = str(payload.get("number") or payload.get("pull_request", {}).get("number") or repo)
+    repo = payload.get("repository", {}).get("full_name", "")
+    installation_id = payload.get("installation", {}).get("id")
 
-    summary = f"[GitHub] {event_type} on {repo}"
+    # Handle Pull Request Governance Intake
     if "pull_request" in payload:
         pr = payload["pull_request"]
+        action = payload.get("action", "")
+        pr_number = pr.get("number")
+        head_sha = pr.get("head", {}).get("sha", "")
         title = pr.get("title", "")
         body = pr.get("body", "")
-        summary = f"PR #{pr.get('number')} {event_type}: {title}. {body}"
+        source_id = f"pr-{pr_number}"
+        summary = f"PR #{pr_number} [{action}]: {title}. {body}"
 
+        # Persist the raw ingestion event
+        event = await _save_event(db, "github", source_id, summary, payload)
+
+        # Process PR changes on opened, synchronize (new commits), or reopened
+        if action in ("opened", "synchronize", "reopened") and repo and head_sha:
+            # 1. Immediate Pending Status
+            await _github_connector.set_commit_status(
+                repo=repo,
+                sha=head_sha,
+                state="pending",
+                description="Parishad: Verifying diff against official specifications...",
+                installation_id=installation_id,
+            )
+
+            # 2. Fetch PR diff (falls back to title + body if diff endpoint is unreachable)
+            diff_text = await _github_connector.fetch_pr_diff(repo, pr_number, installation_id=installation_id)
+            verification_input = diff_text if diff_text else f"{title}\n{body}"
+
+            # 3. Extract Facts & Domain Units
+            facts = extract_facts(verification_input)
+
+            # 4. Load Active Specifications
+            stmt_docs = select(OfficialDoc).options(selectinload(OfficialDoc.rules)).where(OfficialDoc.is_active == True)
+            docs_db = (await db.execute(stmt_docs)).scalars().all()
+            docs_payload = [
+                {
+                    "doc_id": d.doc_id,
+                    "title": d.title,
+                    "topic": d.topic,
+                    "version": d.version,
+                    "content": d.content,
+                    "rules": [{"label": r.label, "value": r.value, "unit": r.unit} for r in d.rules],
+                }
+                for d in docs_db
+            ] if docs_db else DEFAULT_DOCUMENTS
+
+            # 5. Hybrid Search for Governing Specification
+            pref_unit = facts.proposed_fact.unit if facts.proposed_fact else None
+            search_res = hybrid_search(verification_input, documents=docs_payload, prefer_unit=pref_unit)
+            top_doc = search_res.results[0] if search_res.results else (docs_payload[0] if docs_payload else None)
+
+            # 6. Execute Council Consensus
+            council = await run_council(
+                source=f"GitHub PR #{pr_number}",
+                topic=top_doc.get("topic") if top_doc else "GENERAL",
+                message=verification_input,
+                facts=facts,
+                matched_doc=top_doc,
+                all_docs=docs_payload,
+            )
+
+            has_conflict = council.opinion.has_conflict if council.opinion else False
+
+            # 7. Apply Merge-Blocking or Approval Gate
+            if has_conflict and top_doc and council.opinion:
+                draft_id = f"REV-{datetime.now(timezone.utc).strftime('%H%M%S')}"
+                prop_val_str = str(council.opinion.proposed_value)
+                official_val_str = str(council.opinion.official_value)
+
+                # Stage Pending Approval in SQLite
+                draft = PendingApproval(
+                    draft_id=draft_id,
+                    source=f"GitHub Pull Request (#{pr_number}) [{repo}@{head_sha}]",
+                    topic=top_doc.get("topic", "GENERAL"),
+                    target_doc_id=top_doc.get("doc_id", "DOC-BMS-402"),
+                    parameter_label=council.opinion.parameter_label or "Specification Limit",
+                    unit=facts.proposed_fact.unit if facts.proposed_fact else "",
+                    old_value=official_val_str,
+                    new_value=prop_val_str,
+                    numeric_new=getattr(facts.proposed_fact, "value", None) if facts.proposed_fact else None,
+                    reason=council.human_summary,
+                    old_text=top_doc.get("content", ""),
+                    proposed_text=top_doc.get("content", "").replace(official_val_str, prop_val_str),
+                    target_doc_version=top_doc.get("version", "v1.0"),
+                    status="PENDING",
+                    council_opinion=council.opinion.model_dump() if council.opinion else None,
+                    council_confidence=council.confidence,
+                )
+                db.add(draft)
+                event.is_signal = True
+                event.signal_type = "SPEC_CONFLICT"
+                await db.commit()
+
+                # Block Merge via Commit Status Failure
+                await _github_connector.set_commit_status(
+                    repo=repo,
+                    sha=head_sha,
+                    state="failure",
+                    description=f"BLOCKED: {council.opinion.parameter_label} {prop_val_str} conflicts with {official_val_str}"[:140],
+                    target_url="http://localhost:3000/approvals",
+                    installation_id=installation_id,
+                )
+
+                # Create Failed Check Run
+                await _github_connector.create_or_update_check_run(
+                    repo=repo,
+                    head_sha=head_sha,
+                    name="Parishad Governance Gate",
+                    status="completed",
+                    conclusion="failure",
+                    output={
+                        "title": "Specification Conflict Detected",
+                        "summary": council.human_summary,
+                        "text": (
+                            f"### 🛑 Parishad Governance Gate\n\n"
+                            f"**Parameter:** {council.opinion.parameter_label}\n"
+                            f"**Official Specification:** {official_val_str} ({top_doc.get('doc_id')})\n"
+                            f"**Proposed Value in PR:** {prop_val_str}\n"
+                            f"**Drift:** {council.opinion.delta_pct}%\n\n"
+                            f"A human reviewer must sign off in Parishad Safety Gate before this PR can merge."
+                        ),
+                    },
+                    installation_id=installation_id,
+                )
+
+                # Post PR Review Comment Requesting Changes
+                await _github_connector.post_pr_review_comment(
+                    repo=repo,
+                    pull_number=pr_number,
+                    body=(
+                        f"### 🛑 Parishad Governance Gate: Merge Blocked\n\n"
+                        f"**Parameter Conflict Detected:**\n> {council.human_summary}\n\n"
+                        f"- **Governing Document:** `{top_doc.get('doc_id')}` ({top_doc.get('title')})\n"
+                        f"- **Official Limit:** `{official_val_str}`\n"
+                        f"- **Proposed Update:** `{prop_val_str}`\n\n"
+                        f"Please request a review on the [Parishad Safety Gate](http://localhost:3000/approvals) to approve or revert this change."
+                    ),
+                    event="REQUEST_CHANGES",
+                    installation_id=installation_id,
+                )
+
+                return WebhookResponse(
+                    status="processed",
+                    event_id=event.id,
+                    source_type="github",
+                    message=f"Conflict detected on PR #{pr_number}. Merge blocked; staged approval {draft_id}.",
+                )
+
+            elif facts.has_signal and not has_conflict:
+                # Aligned / Verified Compliant
+                event.is_signal = True
+                event.signal_type = "SPEC_ALIGNED"
+                await db.commit()
+
+                await _github_connector.set_commit_status(
+                    repo=repo,
+                    sha=head_sha,
+                    state="success",
+                    description=f"Parishad: Verified compliant with {top_doc.get('doc_id') if top_doc else 'specifications'}.",
+                    installation_id=installation_id,
+                )
+                await _github_connector.create_or_update_check_run(
+                    repo=repo,
+                    head_sha=head_sha,
+                    name="Parishad Governance Gate",
+                    status="completed",
+                    conclusion="success",
+                    output={
+                        "title": "Verified Compliant",
+                        "summary": f"All parameters verified against {top_doc.get('doc_id') if top_doc else 'specifications'}.",
+                    },
+                    installation_id=installation_id,
+                )
+
+                return WebhookResponse(
+                    status="processed",
+                    event_id=event.id,
+                    source_type="github",
+                    message=f"PR #{pr_number} verified compliant.",
+                )
+            else:
+                # Neutral / No Specification Rules Altered
+                await _github_connector.set_commit_status(
+                    repo=repo,
+                    sha=head_sha,
+                    state="success",
+                    description="Parishad: No official specification constraints altered.",
+                    installation_id=installation_id,
+                )
+                await _github_connector.create_or_update_check_run(
+                    repo=repo,
+                    head_sha=head_sha,
+                    name="Parishad Governance Gate",
+                    status="completed",
+                    conclusion="neutral",
+                    output={
+                        "title": "Neutral / Unverified",
+                        "summary": "No verified numeric specifications altered in this update.",
+                    },
+                    installation_id=installation_id,
+                )
+                return WebhookResponse(
+                    status="processed",
+                    event_id=event.id,
+                    source_type="github",
+                    message=f"PR #{pr_number} processed with neutral governance verdict.",
+                )
+
+        return WebhookResponse(status="received", event_id=event.id, source_type="github", message=summary[:140])
+
+    # Fallback for non-PR events (pushes, issues, etc.)
+    source_id = str(payload.get("number") or repo)
+    summary = f"[GitHub] {event_type} on {repo}"
     event = await _save_event(db, "github", source_id, summary, payload)
     return WebhookResponse(status="received", event_id=event.id, source_type="github", message=summary[:140])
 
@@ -135,13 +366,46 @@ async def github_webhook(
     "/api/v1/webhooks/slack",
     summary="Receive Slack event",
 )
+@router.post(
+    "/api/v1/ingestion/slack",
+    summary="Receive Slack event (alias)",
+)
+@router.post(
+    "/api/v1/ingestion/webhook/slack",
+    summary="Receive Slack event (webhook alias)",
+)
 async def slack_webhook(
     request: Request,
     db: AsyncSession = Depends(get_db),
+    x_slack_signature: Optional[str] = Header(None, alias="X-Slack-Signature"),
+    x_slack_request_timestamp: Optional[str] = Header(None, alias="X-Slack-Request-Timestamp"),
 ):
-    """Handle Slack Events API payloads including URL verification challenge."""
+    """Handle Slack Events API payloads including HMAC verification and replay guard."""
+    import time
+    import os
+
+    raw_body = await request.body()
+    settings = get_settings()
+    slack_secret = os.getenv("SLACK_SIGNING_SECRET", getattr(settings, "SLACK_SIGNING_SECRET", "slack-secret-parishad"))
+
+    if x_slack_signature or x_slack_request_timestamp or os.getenv("ENV", "development").lower() == "production":
+        if not x_slack_request_timestamp or not x_slack_signature:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing Slack signature or timestamp headers.")
+        try:
+            req_ts = int(x_slack_request_timestamp)
+        except ValueError:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid Slack timestamp.")
+
+        if abs(time.time() - req_ts) > 300:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Timestamp out of allowed window (replay attack prevention).")
+
+        sig_basestring = f"v0:{req_ts}:{raw_body.decode('utf-8', errors='ignore')}"
+        computed_sig = "v0=" + hmac.new(slack_secret.encode(), sig_basestring.encode(), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(computed_sig, x_slack_signature):
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid Slack webhook HMAC-SHA256 signature.")
+
     try:
-        payload = await request.json()
+        payload = json.loads(raw_body)
     except Exception:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid JSON body")
 

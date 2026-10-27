@@ -97,6 +97,7 @@ class PendingApproval(Base):
     status = Column(String(16), default="PENDING", index=True)  # PENDING | APPROVED | DECLINED
     reviewed_at = Column(DateTime, nullable=True)
     review_note = Column(Text, nullable=True)
+    submitter_id = Column(String(128), default="engineer_author", nullable=True)
 
     # Council of Agents verification
     council_opinion = Column(JSON, nullable=True)

@@ -14,6 +14,7 @@ import httpx
 from pydantic import BaseModel, Field
 
 from app.config import get_settings
+from app.extraction.fact_extractor import normalize_unit_and_value
 
 logger = logging.getLogger(__name__)
 
@@ -112,36 +113,49 @@ async def analyze_opinion(
     prop_unit_norm = str(prop_unit).lower().strip()
     update_text_lower = update_text.lower()
 
+    # Dimensional normalization of proposed value
+    prop_dim, prop_c_unit, prop_c_val = normalize_unit_and_value(float(prop_val), prop_unit_norm)
+
     # Parameter-aware matching:
-    # 1. Exact unit match
+    # 1. Exact unit match (when unit is present)
     unit_matched_rules = [
         r for r in doc_rules
-        if r.get("unit", "").lower().strip() == prop_unit_norm
+        if prop_unit_norm and r.get("unit", "").lower().strip() == prop_unit_norm
     ]
 
-    if len(unit_matched_rules) == 1:
-        matching_rule = unit_matched_rules[0]
-    elif len(unit_matched_rules) > 1:
-        # Disambiguate by parameter label keywords matching update text
+    # 2. Dimensional unit match (e.g. mV matches V, kbps matches Mbps, minutes matches hours)
+    dim_matched_rules = []
+    if prop_dim != "generic":
+        for r in doc_rules:
+            r_dim, _, _ = normalize_unit_and_value(float(r.get("value", 0.0)), r.get("unit", ""))
+            if r_dim == prop_dim:
+                dim_matched_rules.append(r)
+
+    candidate_rules = unit_matched_rules or dim_matched_rules
+
+    if len(candidate_rules) == 1:
+        matching_rule = candidate_rules[0]
+    elif len(candidate_rules) > 1:
+        # Disambiguate by parameter label keywords matching update text or prop_label
         best_r = None
         best_score = -1
-        for r in unit_matched_rules:
+        search_corpus = f"{update_text_lower} {str(prop_label).lower()}"
+        for r in candidate_rules:
             lbl = r.get("label", "").lower()
-            score = sum(1 for word in lbl.split() if len(word) > 3 and word in update_text_lower)
+            score = sum(1 for word in lbl.split() if len(word) > 3 and word in search_corpus)
             if score > best_score:
                 best_score = score
                 best_r = r
-        matching_rule = best_r or unit_matched_rules[0]
+        matching_rule = best_r or candidate_rules[0]
     else:
-        # Fallback ONLY if parameter name matches explicitly in rule label
+        # Fallback if parameter name matches explicitly in rule label
+        search_corpus = f"{update_text_lower} {str(prop_label).lower()}"
         for r in doc_rules:
             lbl = r.get("label", "").lower()
-            if any(term in lbl for term in ["voltage", "cutoff", "speed", "refund", "thermal", "latency", "frequency"] if term in update_text_lower):
-                # Verify dimension compatibility
-                r_unit = r.get("unit", "").lower()
-                if (prop_unit_norm in ["v", "volts"] and r_unit in ["v", "volts"]) or \
-                   (prop_unit_norm in ["mbps", "kbps"] and r_unit in ["mbps", "kbps"]) or \
-                   (prop_unit_norm in ["days", "hours"] and r_unit in ["days", "hours"]):
+            if any(term in lbl for term in ["voltage", "cutoff", "speed", "refund", "thermal", "latency", "frequency", "budget", "memory"] if term in search_corpus):
+                # Verify dimension compatibility if unit is present
+                r_dim, _, _ = normalize_unit_and_value(float(r.get("value", 0.0)), r.get("unit", ""))
+                if not prop_unit_norm or prop_dim == r_dim or r.get("unit", "").lower().strip() == prop_unit_norm:
                     matching_rule = r
                     break
 
@@ -162,12 +176,21 @@ async def analyze_opinion(
     rule_unit = matching_rule.get("unit", prop_display_unit)
 
     official_formatted = f"{official_num} {rule_unit.upper()}"
-    proposed_formatted = f"{proposed_num} {rule_unit.upper()}"
+    proposed_formatted = f"{proposed_num} {prop_display_unit.upper() if prop_display_unit else rule_unit.upper()}"
 
-    if official_num != proposed_num:
+    # Dimensional equivalence comparison
+    off_dim, off_c_unit, off_c_val = normalize_unit_and_value(official_num, rule_unit)
+    prop_dim, prop_c_unit, prop_c_val = normalize_unit_and_value(proposed_num, prop_unit_norm or prop_display_unit)
+
+    if off_dim == prop_dim and off_dim != "generic":
+        is_equivalent = abs(prop_c_val - off_c_val) <= 0.05
+    else:
+        is_equivalent = (official_num == proposed_num)
+
+    if not is_equivalent:
         # Deterministic percentage formula with explicit zero-baseline handling
-        if official_num != 0.0:
-            delta = abs((proposed_num - official_num) / abs(official_num)) * 100.0
+        if off_c_val != 0.0:
+            delta = abs((prop_c_val - off_c_val) / abs(off_c_val)) * 100.0
             delta_pct = round(delta, 1)
             is_zero_baseline = False
         else:

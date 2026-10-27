@@ -37,6 +37,7 @@ router = APIRouter(prefix="/api/v1/check", tags=["check"])
 class CheckRequest(BaseModel):
     message: Optional[str] = None
     content: Optional[str] = None
+    diff_text: Optional[str] = None
     source: str = "GitHub Pull Request"
     topic: Optional[str] = None
     category: Optional[str] = None
@@ -44,7 +45,7 @@ class CheckRequest(BaseModel):
     privacy_enabled: Optional[bool] = None
 
     def get_text(self) -> str:
-        return (self.message or self.content or "").strip()
+        return (self.diff_text or self.message or self.content or "").strip()
 
     def get_topic(self) -> str:
         return self.topic or self.category or "AUTO"
@@ -185,8 +186,24 @@ async def check_update(body: CheckRequest, db: AsyncSession = Depends(get_db)):
 
     # ── Step 3: Fact Extraction ───────────────────────────────────────────────
     extraction = extract_facts(clean_text)
-    facts_list_str = [f"{f.value} {f.display_unit}" for f in extraction.all_facts]
-    prop_fact_str = f"{extraction.proposed_fact.value} {extraction.proposed_fact.display_unit}" if extraction.proposed_fact else None
+    facts_list_str = [f"{f.value} {getattr(f, 'display_unit', f.unit)}" for f in extraction.all_facts]
+    prop_fact_str = f"{extraction.proposed_fact.value} {getattr(extraction.proposed_fact, 'display_unit', extraction.proposed_fact.unit)}" if extraction.proposed_fact else None
+
+    # Deterministic Ambiguity Check
+    if extraction.is_ambiguous:
+        return CheckResult(
+            verdict="insufficient_evidence",
+            title="Ambiguous Change Proposal",
+            subtitle="INSUFFICIENT_EVIDENCE: Multiple competing numerical parameters detected without clear binding.",
+            message=extraction.ambiguity_reason or "Multiple candidate numerical modifications detected without unambiguous target binding.",
+            confidence=0.5,
+            all_facts=facts_list_str,
+            threats=[],
+            privacy_clean=redaction.is_clean,
+            clean_text=clean_text,
+            is_safe=True,
+            threat_score=guard.threat_score,
+        )
 
     # ── Step 4: Entity Resolution ─────────────────────────────────────────────
     entities_res = resolve_entities(clean_text)
@@ -213,7 +230,7 @@ async def check_update(body: CheckRequest, db: AsyncSession = Depends(get_db)):
 
     extracted_unit = extraction.proposed_fact.unit if extraction.proposed_fact else None
     search_res = hybrid_search(clean_text, documents=docs_payload, top_k=3, prefer_topic=topic_val, prefer_unit=extracted_unit)
-    top_doc_dict = search_res.results[0] if search_res.results else (docs_payload[0] if docs_payload else None)
+    top_doc_dict = search_res.results[0] if (search_res and search_res.results) else None
 
     top_doc_id = top_doc_dict.get("doc_id") if top_doc_dict else None
     top_doc_title = top_doc_dict.get("title") if top_doc_dict else None
@@ -343,6 +360,12 @@ async def check_update(body: CheckRequest, db: AsyncSession = Depends(get_db)):
         subtitle = "Message contains general communication / casual chatter"
         message = "This message does not modify any official company parameters, tolerances, or specifications."
         explanation = "Casual team chatter filtered out by signal-vs-noise engine."
+    elif council.opinion and "INSUFFICIENT_EVIDENCE" in (council.opinion.reasoning or ""):
+        verdict = "unverified"
+        title = "Unverified Parameter Modification"
+        subtitle = f"No corresponding specification rule constraint found in {top_doc_id}"
+        message = f"The update proposes '{param_label}' = '{proposed_val}', but this parameter cannot be verified against any official rule in {top_doc_title} ({top_doc_id})."
+        explanation = council.opinion.reasoning
     else:
         verdict = "aligned"
         title = "Verified Compliant"

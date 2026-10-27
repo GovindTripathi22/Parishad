@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 from datetime import datetime, timezone
 from typing import Any, Optional
 
@@ -18,7 +19,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.auth.security import AuthUser, Role, require_role
+from app.auth.security import AuthUser, Role, require_role, enforce_separation_of_duties
 from app.database.connection import get_db
 from app.database.models import (
     DecisionLedgerEntry,
@@ -26,6 +27,7 @@ from app.database.models import (
     OfficialDoc,
     PendingApproval,
 )
+from app.ingestion.github_connector import GitHubConnector
 
 logger = logging.getLogger(__name__)
 
@@ -181,6 +183,10 @@ async def approve_draft(
     if approval.status != "PENDING":
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"Draft already resolved as {approval.status}")
 
+    # Enforce separation of duties
+    submitter_candidate = getattr(approval, "submitter_id", None) or getattr(approval, "source", None)
+    enforce_separation_of_duties(submitter_candidate, user)
+
     now = datetime.now(timezone.utc)
     approval_note = body.note or f"Approved by {user.username} via Parishad Human Safety Gate."
     updated_text = body.edited_text or approval.proposed_text
@@ -195,8 +201,11 @@ async def approve_draft(
     if doc:
         # Optimistic Concurrency Check: verify document version hasn't changed underneath
         expected_ver = getattr(approval, "target_doc_version", None)
-        if expected_ver and expected_ver != doc.version and expected_ver != "v1.0":
-            logger.warning("Version concurrency alert: draft expected %s, document is at %s", expected_ver, doc.version)
+        if expected_ver and expected_ver != doc.version:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Optimistic concurrency conflict: expected {expected_ver}, but official document is now at {doc.version}",
+            )
 
         doc.content = updated_text
         doc.updated_at = now
@@ -208,11 +217,26 @@ async def approve_draft(
             new_version_str = f"{doc.version}.1"
             doc.version = new_version_str
 
-        # Update matching rule value if numeric
+        # Update matching rule value if numeric, targeting rule.id == approval.rule_id first
         if approval.numeric_new is not None:
-            for rule in doc.rules:
-                if rule.unit.lower() == approval.unit.lower():
-                    rule.value = approval.numeric_new
+            target_rule_id = getattr(approval, "rule_id", None)
+            matched_rules = [r for r in doc.rules if target_rule_id and str(getattr(r, "id", "")) == str(target_rule_id)]
+            if not matched_rules:
+                target_unit = (approval.unit or "").lower().strip()
+                target_label = (approval.parameter_label or "").lower().strip()
+                label_and_unit = [r for r in doc.rules if (r.unit or "").lower().strip() == target_unit and (target_label in (r.label or "").lower() or (r.label or "").lower() in target_label)]
+                if label_and_unit:
+                    matched_rules = label_and_unit
+                else:
+                    unit_matches = [r for r in doc.rules if (r.unit or "").lower().strip() == target_unit]
+                    if len(unit_matches) > 1:
+                        raise HTTPException(
+                            status_code=status.HTTP_409_CONFLICT,
+                            detail="Ambiguous rule mutation: multiple rules share this unit; explicit rule_id is required.",
+                        )
+                    matched_rules = unit_matches
+            for rule in matched_rules:
+                rule.value = approval.numeric_new
 
     # 2. Add immutable Decision Ledger entry with full SHA-256 hash chaining
     total_ledger = (await db.execute(select(func.count(DecisionLedgerEntry.id)))).scalar() or 0
@@ -265,6 +289,56 @@ async def approve_draft(
     approval.new_value = final_new_val
 
     await db.commit()
+
+    # 4. Outbound GitHub Unblocking (if source is a GitHub Pull Request)
+    try:
+        source_str = approval.source or ""
+        pr_match = re.search(r"GitHub Pull Request \(#(\d+)\)(?:\s*\[([^@]+)@([a-fA-F0-9]+)\])?", source_str)
+        logger.info("Approval outbound check: source='%s', pr_match=%s", source_str, bool(pr_match))
+        if pr_match:
+            pr_num = pr_match.group(1)
+            repo = pr_match.group(2)
+            head_sha = pr_match.group(3)
+            logger.info("Extracted PR details: pr_num=%s, repo=%s, head_sha=%s", pr_num, repo, head_sha)
+            if repo and head_sha:
+                gh = GitHubConnector()
+                # Unblock Commit Status
+                await gh.set_commit_status(
+                    repo=repo,
+                    sha=head_sha,
+                    state="success",
+                    description=f"Parishad: Approved by @{user.username} (Inscribed as {decision_id})"[:140],
+                    target_url="http://localhost:3000/ledger",
+                )
+                # Mark Check Run as Success
+                await gh.create_or_update_check_run(
+                    repo=repo,
+                    head_sha=head_sha,
+                    name="Parishad Governance Gate",
+                    status="completed",
+                    conclusion="success",
+                    output={
+                        "title": "Specification Update Approved",
+                        "summary": f"Approved by @{user.username} and inscribed into Parishad Cryptographic Ledger ({decision_id}).",
+                        "text": f"Document `{approval.target_doc_id}` updated to version `{new_version_str}`.\n\nLedger Hash: `{full_hash}`",
+                    },
+                )
+                # Post approval review comment
+                await gh.post_pr_review_comment(
+                    repo=repo,
+                    pull_number=pr_num,
+                    body=(
+                        f"### ✅ Parishad Governance Gate: Specification Approved\n\n"
+                        f"Reviewer **@{user.username}** approved this specification update.\n"
+                        f"- **Decision Ledger:** `{decision_id}`\n"
+                        f"- **Target Document:** `{approval.target_doc_id}` ({new_version_str})\n"
+                        f"- **Ledger Hash:** `{full_hash}`\n\n"
+                        f"Branch merge checks have been unblocked."
+                    ),
+                    event="APPROVE",
+                )
+    except Exception as gh_err:
+        logger.warning("Notice updating external GitHub status on approval: %s", gh_err)
 
     return ActionResponse(
         id=approval.draft_id,
@@ -358,6 +432,37 @@ async def decline_draft(
     approval.review_note = decline_note
 
     await db.commit()
+
+    # Outbound GitHub Notification on Decline
+    try:
+        source_str = approval.source or ""
+        pr_match = re.search(r"GitHub Pull Request \(#(\d+)\)(?:\s*\[([^@]+)@([a-fA-F0-9]+)\])?", source_str)
+        if pr_match:
+            pr_num = pr_match.group(1)
+            repo = pr_match.group(2)
+            head_sha = pr_match.group(3)
+            if repo and head_sha:
+                gh = GitHubConnector()
+                await gh.set_commit_status(
+                    repo=repo,
+                    sha=head_sha,
+                    state="failure",
+                    description=f"REJECTED: Drift declined by @{user.username} ({decline_note})"[:140],
+                    target_url="http://localhost:3000/ledger",
+                )
+                await gh.post_pr_review_comment(
+                    repo=repo,
+                    pull_number=pr_num,
+                    body=(
+                        f"### ❌ Parishad Governance Gate: Proposal Declined\n\n"
+                        f"Reviewer **@{user.username}** declined this specification update.\n"
+                        f"- **Reason:** {decline_note}\n\n"
+                        f"Please revert the conflicting parameter before attempting to merge."
+                    ),
+                    event="REQUEST_CHANGES",
+                )
+    except Exception as gh_err:
+        logger.warning("Notice updating external GitHub status on decline: %s", gh_err)
 
     return ActionResponse(
         id=approval.draft_id,

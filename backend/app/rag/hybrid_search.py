@@ -23,6 +23,7 @@ class DocumentHit(BaseModel):
     id: str = Field("", description="Compatibility alias for doc_id.")
     title: str = Field(..., description="Document title.")
     topic: str = Field(..., description="Domain/topic classification.")
+    version: str = Field("v1.0", description="Document version.")
     content: str = Field(..., description="Document text content.")
     snippet: str = Field("", description="Relevant text excerpt.")
     score: float = Field(..., description="Combined normalized hybrid score (0.0–1.0).")
@@ -276,6 +277,7 @@ def hybrid_search(
             doc_id=d.get("doc_id", "DOC-000"),
             title=d.get("title", "Untitled"),
             topic=d.get("topic", "GENERAL"),
+            version=d.get("version", "v1.0"),
             content=d.get("content", ""),
             snippet=d.get("content", "")[:240],
             score=final_score,

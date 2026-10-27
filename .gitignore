@@ -54,3 +54,11 @@ Thumbs.db
 
 # Pytest
 .pytest_cache/
+
+.interview_prep_local/
+SYSTEM_DEMO_SCRIPT_AND_CHEATSHEET.md
+PARISHAD_SYSTEM_DEMO_DOSSIER.*
+
+*.db-shm
+*.db-wal
+parishad.db*

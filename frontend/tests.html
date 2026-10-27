@@ -40,69 +40,132 @@
 <body class="min-h-screen flex flex-col selection:bg-indigo-600/30 selection:text-indigo-100">
 
   <!-- ===================================================================
-       HEADER
+       HEADER (RESPONSIVE & PADDED)
        =================================================================== -->
-  <header class="w-full h-16 px-4 sm:px-8 flex items-center justify-between border-b border-white/[0.08] bg-[#08090C]/90 backdrop-blur-xl sticky top-0 z-50">
-    <!-- Brand & Server Status -->
-    <div class="flex items-center gap-3">
-      <a href="/" class="flex items-center gap-2.5 group">
-        <div class="w-8 h-8 rounded-xl bg-gradient-to-br from-indigo-500/20 via-purple-500/10 to-indigo-950/40 p-1 border border-indigo-500/30 shadow-lg shadow-indigo-950/50 flex items-center justify-center group-hover:border-indigo-400 group-hover:scale-105 transition-all duration-200">
-          <img src="/static/logo.svg" alt="Parishad Logo" class="w-full h-full object-contain filter drop-shadow" />
+  <header class="w-full h-16 border-b border-white/[0.08] bg-[#08090C]/90 backdrop-blur-xl sticky top-0 z-50 px-3 sm:px-6">
+    <div class="max-w-7xl mx-auto h-full flex items-center justify-between gap-2 sm:gap-4">
+      
+      <!-- Brand & Status & Persona Role -->
+      <div class="flex items-center gap-2 sm:gap-3 min-w-0 flex-shrink-0">
+        <a href="/" class="flex items-center gap-2 group flex-shrink-0">
+          <div class="w-8 h-8 rounded-xl bg-gradient-to-br from-indigo-500/20 via-purple-500/10 to-indigo-950/40 p-1 border border-indigo-500/30 shadow-lg shadow-indigo-950/50 flex items-center justify-center group-hover:border-indigo-400 group-hover:scale-105 transition-all duration-200">
+            <img src="/static/logo.svg" alt="Parishad Logo" class="w-full h-full object-contain filter drop-shadow" />
+          </div>
+          <span class="text-sm font-bold tracking-tight text-white group-hover:text-indigo-200 transition-colors">Parishad</span>
+        </a>
+
+        <span class="text-[10px] font-mono px-2 py-0.5 rounded-full bg-emerald-950/60 text-emerald-400 border border-emerald-500/30 font-medium flex items-center gap-1.5 cursor-default select-none hidden sm:inline-flex" title="Parishad Server Status">
+          <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
+          <span id="syncStatusText">Active (:3000)</span>
+        </span>
+
+        <div class="flex items-center gap-1.5 pl-1 border-l border-white/10 hidden md:flex">
+          <label for="personaRoleSwitcher" class="text-[10px] font-mono uppercase tracking-wider text-slate-400 font-semibold">Role:</label>
+          <select id="personaRoleSwitcher" class="parishad-persona-select text-[11px] font-mono" title="Simulate RBAC Identity (Engineer vs Reviewer vs Auditor vs Admin)" onchange="window.switchPersonaRole(this.value)">
+            <option value="reviewer">Reviewer</option>
+            <option value="engineer">Engineer</option>
+            <option value="auditor">Auditor</option>
+            <option value="admin">Admin</option>
+            <option value="viewer">Viewer</option>
+          </select>
         </div>
-        <span class="text-sm font-bold tracking-tight text-white group-hover:text-indigo-200 transition-colors">Parishad</span>
-      </a>
-      <span class="text-[10px] font-mono px-2 py-0.5 rounded-full bg-emerald-950/60 text-emerald-400 border border-emerald-500/30 font-medium flex items-center gap-1.5 cursor-default select-none" title="FastAPI Backend Status: Port 8000">
-        <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
-        <span id="syncStatusText">Active (:8000)</span>
-      </span>
+      </div>
+
+      <!-- Center Navigation Tabs -->
+      <nav class="hidden lg:flex items-center gap-0.5 p-1 rounded-xl bg-black/25 border border-white/[0.06] flex-shrink-1 min-w-0 overflow-hidden">
+        <a href="/check" class="chapter-tab px-2.5 py-1 text-xs" id="tab-check">
+          <span class="material-symbols-outlined text-[15px] opacity-80">fact_check</span>
+          <span class="hidden xl:inline">Review Changes</span>
+          <span class="xl:hidden">Review</span>
+        </a>
+        <a href="/approvals" class="chapter-tab px-2.5 py-1 text-xs" id="tab-approvals">
+          <span class="material-symbols-outlined text-[15px] opacity-80">verified_user</span>
+          <span>Approvals</span>
+          <span id="tabPendingBadge" class="font-mono text-[10px] bg-amber-500/20 text-amber-300 border border-amber-500/30 px-1.5 py-0.2 rounded-full font-bold ml-0.5">1</span>
+        </a>
+        <a href="/brain" class="chapter-tab px-2.5 py-1 text-xs" id="tab-brain">
+          <span class="material-symbols-outlined text-[15px] opacity-80">psychology</span>
+          <span class="hidden xl:inline">Knowledge Base</span>
+          <span class="xl:hidden">Brain</span>
+        </a>
+        <a href="/ledger" class="chapter-tab px-2.5 py-1 text-xs" id="tab-ledger">
+          <span class="material-symbols-outlined text-[15px] opacity-80">history_edu</span>
+          <span class="hidden xl:inline">Decision History</span>
+          <span class="xl:hidden">Ledger</span>
+        </a>
+        <a href="/tests" class="chapter-tab active px-2.5 py-1 text-xs" id="tab-tests">
+          <span class="material-symbols-outlined text-[15px] opacity-80">task_alt</span>
+          <span class="hidden xl:inline">System Health</span>
+          <span class="xl:hidden">Health</span>
+        </a>
+        <a href="/guide" class="chapter-tab px-2.5 py-1 text-xs" id="tab-guide">
+          <span class="material-symbols-outlined text-[15px] opacity-80">menu_book</span>
+          <span>Guide</span>
+        </a>
+      </nav>
+
+      <!-- Right Actions -->
+      <div id="headerRightControls" class="flex items-center gap-1.5 sm:gap-2 flex-shrink-0">
+        <a href="/brain" title="Search Knowledge Base (Cmd+K)" class="hidden sm:inline-flex items-center gap-1.5 text-xs text-slate-400 bg-white/5 border border-white/10 px-2.5 py-1.5 rounded-lg hover:text-white transition">
+          <span class="material-symbols-outlined text-[14px]">search</span>
+          <kbd class="font-mono text-[10px] text-slate-400">⌘K</kbd>
+        </a>
+        <button id="themeToggleBtn" onclick="toggleTheme()" title="Toggle Light / Dark Mode" class="icon-btn">
+          <span id="themeIcon" class="material-symbols-outlined text-[16px]">light_mode</span>
+        </button>
+        <button id="soundToggleBtn" onclick="toggleAudioFeedback()" title="Toggle Sound Feedback" class="icon-btn">
+          <span id="soundIcon" class="material-symbols-outlined text-[16px]">volume_up</span>
+        </button>
+        <button id="demoTourBtn" onclick="toggleDemoTour()" title="Guided Walkthrough (Hotkey: D)" class="btn-main px-3 py-1.5 text-xs font-semibold">
+          <span class="material-symbols-outlined text-[15px]">play_circle</span>
+          <span class="hidden sm:inline">Demo</span>
+          <kbd class="font-mono text-[9px] bg-black/30 text-indigo-200 px-1 py-0.5 rounded border border-indigo-400/30 hidden md:inline">D</kbd>
+        </button>
+        <button id="mobileMenuBtn" onclick="toggleMobileMenu()" title="Open Navigation Menu" class="icon-btn lg:hidden">
+          <span class="material-symbols-outlined text-[18px]">menu</span>
+        </button>
+      </div>
+
     </div>
 
-    <!-- Clean, Aesthetic Navigation for Non-Technical & Technical Users -->
-    <nav class="hidden lg:flex items-center gap-1 p-1 rounded-xl bg-black/20 border border-white/[0.06]">
-      <a href="/check" class="chapter-tab" id="tab-check">
-        <span class="material-symbols-outlined text-[15px] opacity-70">fact_check</span>
-        <span>Review Changes</span>
-      </a>
-      <a href="/approvals" class="chapter-tab" id="tab-approvals">
-        <span class="material-symbols-outlined text-[15px] opacity-70">verified_user</span>
-        <span>Approvals</span>
-        <span id="tabPendingBadge" class="font-mono text-[10px] bg-amber-500/20 text-amber-300 border border-amber-500/30 px-1.5 py-0.2 rounded-full font-bold ml-0.5">2</span>
-      </a>
-      <a href="/brain" class="chapter-tab" id="tab-brain">
-        <span class="material-symbols-outlined text-[15px] opacity-70">psychology</span>
-        <span>Knowledge Base</span>
-      </a>
-      <a href="/ledger" class="chapter-tab" id="tab-ledger">
-        <span class="material-symbols-outlined text-[15px] opacity-70">history_edu</span>
-        <span>Decision History</span>
-      </a>
-      <a href="/tests" class="chapter-tab active" id="tab-tests">
-        <span class="material-symbols-outlined text-[15px] opacity-70">task_alt</span>
-        <span>System Health</span>
-      </a>
-      <a href="/guide" class="chapter-tab" id="tab-guide">
-        <span class="material-symbols-outlined text-[15px] opacity-70">menu_book</span>
-        <span>Help Guide</span>
-      </a>
-    </nav>
-
-    <!-- Header Actions -->
-    <div id="headerRightControls" class="flex items-center gap-2">
-      <a href="/brain" title="Search Knowledge Base (Cmd+K)" class="hidden sm:flex items-center gap-1.5 text-xs text-slate-400 bg-white/5 border border-white/10 px-2.5 py-1.5 rounded-lg hover:text-white transition">
-        <span class="material-symbols-outlined text-[14px]">search</span>
-        <kbd class="font-mono text-[10px] text-slate-400">⌘K</kbd>
-      </a>
-      <button id="themeToggleBtn" onclick="toggleTheme()" title="Toggle Theme" class="w-8 h-8 rounded-lg border border-white/10 bg-white/5 flex items-center justify-center text-slate-400 hover:text-white transition cursor-pointer">
-        <span id="themeIcon" class="material-symbols-outlined text-[16px]">light_mode</span>
-      </button>
-      <button id="soundToggleBtn" onclick="toggleAudioFeedback()" title="Toggle Audio" class="w-8 h-8 rounded-lg border border-white/10 bg-white/5 flex items-center justify-center text-slate-400 hover:text-white transition cursor-pointer">
-        <span id="soundIcon" class="material-symbols-outlined text-[16px]">volume_up</span>
-      </button>
-      <button onclick="toggleDemoTour()" title="Guided Walkthrough (Hotkey: D)" class="btn-main px-3 py-1.5 text-xs font-semibold cursor-pointer">
-        <span class="material-symbols-outlined text-[14px]">play_circle</span>
-        <span class="hidden md:inline">Guided Demo</span>
-        <kbd class="font-mono text-[9px] bg-black/30 text-indigo-200 px-1 py-0.5 rounded border border-indigo-400/30">D</kbd>
-      </button>
+    <!-- Mobile Nav Drawer -->
+    <div id="mobileNavDrawer" class="hidden-drawer lg:hidden fixed top-16 left-0 w-full bg-[#0E1017]/95 border-b border-white/10 backdrop-blur-2xl px-4 py-4 space-y-3 z-40 shadow-2xl">
+      <div class="flex items-center justify-between pb-2 border-b border-white/10">
+        <span class="text-xs font-mono uppercase tracking-wider text-slate-400 font-semibold">Simulated RBAC Role</span>
+        <select id="mobilePersonaSwitcher" class="parishad-persona-select text-xs font-mono" onchange="window.switchPersonaRole(this.value)">
+          <option value="reviewer">Reviewer</option>
+          <option value="engineer">Engineer</option>
+          <option value="auditor">Auditor</option>
+          <option value="admin">Admin</option>
+          <option value="viewer">Viewer</option>
+        </select>
+      </div>
+      <div class="grid grid-cols-2 gap-2 text-xs font-medium">
+        <a href="/check" class="p-2.5 rounded-lg bg-white/5 border border-white/10 hover:border-indigo-500/40 flex items-center gap-2 text-slate-200">
+          <span class="material-symbols-outlined text-[16px] text-indigo-400">fact_check</span>
+          <span>Review Changes</span>
+        </a>
+        <a href="/approvals" class="p-2.5 rounded-lg bg-white/5 border border-white/10 hover:border-amber-500/40 flex items-center gap-2 text-slate-200">
+          <span class="material-symbols-outlined text-[16px] text-amber-400">verified_user</span>
+          <span>Approvals</span>
+        </a>
+        <a href="/brain" class="p-2.5 rounded-lg bg-white/5 border border-white/10 hover:border-emerald-500/40 flex items-center gap-2 text-slate-200">
+          <span class="material-symbols-outlined text-[16px] text-emerald-400">psychology</span>
+          <span>Knowledge Base</span>
+        </a>
+        <a href="/ledger" class="p-2.5 rounded-lg bg-white/5 border border-white/10 hover:border-indigo-500/40 flex items-center gap-2 text-slate-200">
+          <span class="material-symbols-outlined text-[16px] text-indigo-400">history_edu</span>
+          <span>Decision History</span>
+        </a>
+        <a href="/tests" class="p-2.5 rounded-lg bg-purple-500/10 border border-purple-500/30 flex items-center gap-2 text-purple-300 font-bold">
+          <span class="material-symbols-outlined text-[16px]">task_alt</span>
+          <span>System Health</span>
+        </a>
+        <a href="/guide" class="p-2.5 rounded-lg bg-white/5 border border-white/10 hover:border-slate-400 flex items-center gap-2 text-slate-200">
+          <span class="material-symbols-outlined text-[16px] text-slate-400">menu_book</span>
+          <span>Help Guide</span>
+        </a>
+      </div>
     </div>
   </header>
 

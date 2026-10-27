@@ -293,14 +293,64 @@
     }
   };
 
-  // 7. FastAPI Backend Synchronization
+  // 7. FastAPI Backend Synchronization & Persona Identity Management
   const currentPort = window.location.port || (window.location.protocol === 'https:' ? '443' : '3000');
   const BACKEND_BASE = (window.location.protocol.startsWith('http')) ? '' : `http://localhost:${currentPort}`;
   window.BACKEND_BASE = BACKEND_BASE;
   window.backendAvailable = false;
 
+  window.toggleMobileMenu = function () {
+    const drawer = document.getElementById('mobileNavDrawer');
+    if (!drawer) return;
+    const isHidden = drawer.classList.contains('hidden-drawer');
+    if (isHidden) {
+      drawer.classList.remove('hidden-drawer');
+      drawer.classList.add('visible-drawer');
+      window.playTone(520, 'sine', 0.05, 0.02);
+    } else {
+      drawer.classList.add('hidden-drawer');
+      drawer.classList.remove('visible-drawer');
+      window.playTone(380, 'sine', 0.05, 0.02);
+    }
+  };
+
+  window.getCurrentPersonaRole = function () {
+    return localStorage.getItem('parishad_persona_role') || 'reviewer';
+  };
+
+  window.switchPersonaRole = function (role) {
+    const normalized = (role || 'reviewer').toLowerCase();
+    localStorage.setItem('parishad_persona_role', normalized);
+    const switcher = document.getElementById('personaRoleSwitcher');
+    if (switcher && switcher.value !== normalized) {
+      switcher.value = normalized;
+    }
+    const mobileSwitcher = document.getElementById('mobilePersonaSwitcher');
+    if (mobileSwitcher && mobileSwitcher.value !== normalized) {
+      mobileSwitcher.value = normalized;
+    }
+    if (window.showToast) {
+      window.showToast(`Switched active persona to ${normalized.toUpperCase()}`, 'info');
+    }
+  };
+
+  window.getAuthHeaders = function (extraHeaders = {}) {
+    const role = window.getCurrentPersonaRole();
+    return {
+      'Content-Type': 'application/json',
+      'X-Parishad-Role': role,
+      'X-User-Role': role,
+      'X-User-Id': `usr_${role}`,
+      ...extraHeaders
+    };
+  };
+
   window.checkBackendConnectivity = async function () {
     try {
+      const switcher = document.getElementById('personaRoleSwitcher');
+      if (switcher) {
+        switcher.value = window.getCurrentPersonaRole();
+      }
       const res = await fetch(`${BACKEND_BASE}/api/health`, { method: 'GET', signal: AbortSignal.timeout(1500) });
       if (res.ok) {
         window.backendAvailable = true;
@@ -319,10 +369,11 @@
 
   async function syncStateFromBackend() {
     try {
+      const headers = window.getAuthHeaders();
       const [docsRes, appsRes, ledgRes] = await Promise.all([
-        fetch(`${BACKEND_BASE}/api/v1/docs`).then(r => r.json()).catch(() => null),
-        fetch(`${BACKEND_BASE}/api/v1/approvals`).then(r => r.json()).catch(() => null),
-        fetch(`${BACKEND_BASE}/api/v1/ledger`).then(r => r.json()).catch(() => null),
+        fetch(`${BACKEND_BASE}/api/v1/docs`, { headers }).then(r => r.json()).catch(() => null),
+        fetch(`${BACKEND_BASE}/api/v1/approvals`, { headers }).then(r => r.json()).catch(() => null),
+        fetch(`${BACKEND_BASE}/api/v1/ledger`, { headers }).then(r => r.json()).catch(() => null),
       ]);
       if (Array.isArray(docsRes) && docsRes.length > 0) {
         window.appState.officialDocs = docsRes.map(d => {
@@ -675,11 +726,11 @@
     }
     if (pill) {
       if (cfg.configured) {
-        pill.className = 'hidden md:flex items-center gap-1.5 text-[11px] font-sans px-2.5 py-1 rounded-full border border-emerald-500/30 bg-emerald-950/40 text-emerald-300 font-medium cursor-pointer hover:bg-emerald-950/60 transition';
+        pill.className = 'hidden xl:inline-flex items-center gap-1.5 text-[11px] font-sans px-2.5 py-1 rounded-full border border-emerald-500/30 bg-emerald-950/40 text-emerald-300 font-medium cursor-pointer hover:bg-emerald-950/60 transition flex-shrink-0';
         pill.innerHTML = `<span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span><span>Gemini AI Connected</span>`;
         pill.title = 'Google Gemini AI is active (Vision OCR, neural embeddings, reasoning)';
       } else {
-        pill.className = 'hidden md:flex items-center gap-1.5 text-[11px] font-sans px-2.5 py-1 rounded-full border border-indigo-500/30 bg-indigo-500/10 text-indigo-300 font-medium cursor-pointer hover:bg-indigo-500/20 transition';
+        pill.className = 'hidden xl:inline-flex items-center gap-1.5 text-[11px] font-sans px-2.5 py-1 rounded-full border border-indigo-500/30 bg-indigo-500/10 text-indigo-300 font-medium cursor-pointer hover:bg-indigo-500/20 transition flex-shrink-0';
         pill.innerHTML = `<span class="material-symbols-outlined text-[13px] text-indigo-400">key</span><span>Configure AI</span>`;
         pill.title = 'Click to activate Gemini Vision OCR, neural embeddings, and AI reasoning';
       }

@@ -39,8 +39,14 @@ logger = logging.getLogger("parishad")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    """Initialise the database on startup."""
+    """Initialise the database on startup and validate production constraints."""
     logger.info("Parishad starting up …")
+    cfg = get_settings()
+    prod_errors = cfg.validate_production_settings()
+    if prod_errors:
+        logger.critical("PRODUCTION STARTUP ABORTED:\n%s", "\n".join(prod_errors))
+        raise RuntimeError("Production security checks failed: " + "; ".join(prod_errors))
+
     try:
         from app.database.connection import init_db
 
@@ -58,7 +64,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 app = FastAPI(
     title="Parishad — Autonomous Company Brain & Decision Ledger",
-    version="3.0.0",
+    version="4.3.0",
     description=(
         "Unified platform for checking company updates against official documents, "
         "managing approval workflows, querying the company brain, and maintaining "

@@ -64,6 +64,9 @@ class LedgerStats(BaseModel):
 
 def _format_entry(e: DecisionLedgerEntry) -> dict[str, Any]:
     ts_str = e.timestamp.isoformat() if e.timestamp else None
+    raw_hash = e.hash.replace("sha256:", "") if e.hash else ("0" * 64)
+    pref_hash = f"sha256:{raw_hash}"
+    raw_prev = (getattr(e, "prev_hash", None) or ("0" * 64)).replace("sha256:", "")
     return {
         "id": e.decision_id,
         "decision_id": e.decision_id,
@@ -75,9 +78,12 @@ def _format_entry(e: DecisionLedgerEntry) -> dict[str, Any]:
         "doc_id": e.doc_id,
         "doc_version": getattr(e, "doc_version", "v1.0"),
         "note": e.note or "",
-        "prev_hash": getattr(e, "prev_hash", "0" * 64),
+        "prev_hash": raw_prev,
+        "previous_hash": raw_prev,
         "canonical_payload": getattr(e, "canonical_payload", None),
-        "hash": e.hash,
+        "hash": pref_hash,
+        "current_hash": raw_hash,
+        "raw_hash": raw_hash,
         "timestamp": ts_str,
         "created_at": ts_str,
         "reviewed_by": e.reviewed_by or "admin",

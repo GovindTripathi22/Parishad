@@ -9,9 +9,12 @@ from __future__ import annotations
 import hashlib
 import hmac
 import logging
-from typing import Any
+import time
+from pathlib import Path
+from typing import Any, Optional
 
 import httpx
+import jwt
 
 from app.config import get_settings
 from app.ingestion.base_connector import BaseConnector, EventType, IngestionPayload
@@ -22,12 +25,91 @@ _GITHUB_API = "https://api.github.com"
 
 
 class GitHubConnector(BaseConnector):
-    """Connector for GitHub webhooks and the GitHub REST API."""
+    """Connector for GitHub webhooks and the GitHub REST API (GitHub App + PAT)."""
 
     def __init__(self) -> None:
         settings = get_settings()
         self._webhook_secret: str = settings.GITHUB_WEBHOOK_SECRET
         self._token: str = settings.GITHUB_TOKEN
+        self._app_id: str = getattr(settings, "GITHUB_APP_ID", "")
+        self._app_private_key_path: str = getattr(settings, "GITHUB_APP_PRIVATE_KEY_PATH", "")
+        self._app_private_key: str = getattr(settings, "GITHUB_APP_PRIVATE_KEY", "")
+        self._app_installation_id: str = getattr(settings, "GITHUB_APP_INSTALLATION_ID", "")
+        self._cached_inst_token: Optional[str] = None
+        self._cached_inst_token_expires_at: float = 0.0
+
+    # ── Authentication & Token Resolution ─────────────────────
+
+    def _generate_app_jwt(self) -> str | None:
+        """Generate RS256 JWT for GitHub App authentication."""
+        settings = get_settings()
+        app_id = self._app_id or getattr(settings, "GITHUB_APP_ID", "")
+        if not app_id:
+            return None
+
+        private_key = self._app_private_key or getattr(settings, "GITHUB_APP_PRIVATE_KEY", "")
+        key_path_str = self._app_private_key_path or getattr(settings, "GITHUB_APP_PRIVATE_KEY_PATH", "")
+        if not private_key and key_path_str:
+            key_path = Path(key_path_str)
+            if key_path.exists():
+                private_key = key_path.read_text(encoding="utf-8")
+
+        if not private_key:
+            return None
+
+        now = int(time.time())
+        payload = {
+            "iat": now - 60,
+            "exp": now + 540,  # 9 minutes
+            "iss": str(app_id),
+        }
+        try:
+            return jwt.encode(payload, private_key, algorithm="RS256")
+        except Exception as exc:
+            logger.error("Failed to generate GitHub App JWT: %s", exc)
+            return None
+
+    async def get_installation_token(self, installation_id: str | int | None = None) -> str | None:
+        """Exchange GitHub App JWT for an installation access token."""
+        settings = get_settings()
+        inst_id = installation_id or self._app_installation_id or getattr(settings, "GITHUB_APP_INSTALLATION_ID", "")
+        if not inst_id:
+            return None
+
+        now = time.time()
+        if self._cached_inst_token and (self._cached_inst_token_expires_at - now) > 60:
+            return self._cached_inst_token
+
+        jwt_token = self._generate_app_jwt()
+        if not jwt_token:
+            return None
+
+        url = f"{_GITHUB_API}/app/installations/{inst_id}/access_tokens"
+        headers = {
+            "Authorization": f"Bearer {jwt_token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        }
+        try:
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                resp = await client.post(url, headers=headers)
+                if resp.status_code in (200, 201):
+                    data = resp.json()
+                    self._cached_inst_token = data.get("token")
+                    self._cached_inst_token_expires_at = now + 3000
+                    return self._cached_inst_token
+                logger.error("Failed to exchange installation token: %s %s", resp.status_code, resp.text)
+        except Exception as exc:
+            logger.error("Error connecting to GitHub App token service: %s", exc)
+        return None
+
+    async def get_effective_token(self, installation_id: str | int | None = None) -> str | None:
+        """Return GitHub App installation token if configured, otherwise GITHUB_TOKEN."""
+        app_token = await self.get_installation_token(installation_id)
+        if app_token:
+            return app_token
+        settings = get_settings()
+        return getattr(settings, "GITHUB_TOKEN", None) or self._token or None
 
     # ── Webhook Validation ────────────────────────────────────
 
@@ -36,18 +118,24 @@ class GitHubConnector(BaseConnector):
         request_body: bytes,
         headers: dict[str, str],
     ) -> bool:
-        """Validate the GitHub webhook HMAC-SHA256 signature.
+        """Validate the GitHub webhook HMAC-SHA256 signature."""
+        settings = get_settings()
+        secret = getattr(settings, "GITHUB_WEBHOOK_SECRET", None) or self._webhook_secret
+        if not secret:
+            if settings.DEBUG:
+                logger.warning("GITHUB_WEBHOOK_SECRET not configured. Allowing in DEBUG mode.")
+                return True
+            logger.error("GITHUB_WEBHOOK_SECRET missing in production. Webhook rejected.")
+            return False
 
-        GitHub sends the signature in the ``X-Hub-Signature-256`` header
-        as ``sha256=<hex_digest>``.
-        """
-        signature_header = headers.get("x-hub-signature-256", "")
+        lower_headers = {k.lower(): v for k, v in headers.items()}
+        signature_header = lower_headers.get("x-hub-signature-256", "")
         if not signature_header.startswith("sha256="):
             logger.warning("Missing or malformed X-Hub-Signature-256 header.")
             return False
 
         expected = hmac.new(
-            self._webhook_secret.encode("utf-8"),
+            secret.encode("utf-8"),
             request_body,
             hashlib.sha256,
         ).hexdigest()
@@ -299,6 +387,176 @@ class GitHubConnector(BaseConnector):
                 f"PR #{pr_number} ({state}) by @{author}: {title}. "
                 f"Changed files: {changed}. Description: {body}"
             )
+
+    # ── Outbound GitHub Actions & Governance Gate ─────────────
+
+    async def fetch_pr_diff(
+        self,
+        repo: str,
+        pull_number: int | str,
+        installation_id: str | int | None = None,
+    ) -> str | None:
+        """Fetch the unified git diff for a GitHub Pull Request."""
+        token = await self.get_effective_token(installation_id)
+        if not token:
+            logger.warning("No GitHub token configured to fetch PR diff.")
+            return None
+
+        clean_repo = repo.strip("/")
+        url = f"{_GITHUB_API}/repos/{clean_repo}/pulls/{pull_number}"
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github.v3.diff",
+            "X-GitHub-Api-Version": "2022-11-28",
+        }
+        try:
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                resp = await client.get(url, headers=headers)
+                self._check_rate_limit(resp)
+                if resp.status_code == 200:
+                    return resp.text
+                logger.error("Failed to fetch PR diff for %s#%s: %s %s", repo, pull_number, resp.status_code, resp.text[:200])
+        except Exception as exc:
+            logger.error("Network error fetching PR diff: %s", exc)
+        return None
+
+    async def create_or_update_check_run(
+        self,
+        repo: str,
+        head_sha: str,
+        name: str = "Parishad Governance Gate",
+        status: str = "completed",
+        conclusion: str = "neutral",
+        output: dict[str, Any] | None = None,
+        check_run_id: int | None = None,
+        installation_id: str | int | None = None,
+    ) -> dict[str, Any] | None:
+        """
+        Create or update a GitHub Check Run.
+        Conclusions: 'success', 'failure', 'neutral', 'action_required'.
+        """
+        token = await self.get_effective_token(installation_id)
+        if not token:
+            logger.warning("No GitHub token configured for Check Run.")
+            return None
+
+        clean_repo = repo.strip("/")
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        }
+        payload: dict[str, Any] = {
+            "name": name,
+            "status": status,
+        }
+        if status == "completed":
+            payload["conclusion"] = conclusion
+        if output:
+            payload["output"] = output
+
+        try:
+            async with httpx.AsyncClient(timeout=20.0) as client:
+                if check_run_id:
+                    url = f"{_GITHUB_API}/repos/{clean_repo}/check-runs/{check_run_id}"
+                    resp = await client.patch(url, json=payload, headers=headers)
+                else:
+                    url = f"{_GITHUB_API}/repos/{clean_repo}/check-runs"
+                    payload["head_sha"] = head_sha
+                    resp = await client.post(url, json=payload, headers=headers)
+
+                self._check_rate_limit(resp)
+                if resp.status_code in (200, 201):
+                    return resp.json()
+                logger.error("GitHub Check Run failed (%s): %s %s", url, resp.status_code, resp.text[:300])
+        except Exception as exc:
+            logger.error("Exception during GitHub Check Run: %s", exc)
+        return None
+
+    async def set_commit_status(
+        self,
+        repo: str,
+        sha: str,
+        state: str,
+        description: str,
+        context: str = "parishad/governance-gate",
+        target_url: str = "",
+        installation_id: str | int | None = None,
+    ) -> dict[str, Any] | None:
+        """
+        Set GitHub commit status (state: 'success' | 'failure' | 'pending' | 'error').
+        Directly enforces GitHub Required Status Checks and Branch Protection merge blocking.
+        """
+        token = await self.get_effective_token(installation_id)
+        if not token:
+            logger.warning("No GitHub token configured for Commit Status.")
+            return None
+
+        clean_repo = repo.strip("/")
+        url = f"{_GITHUB_API}/repos/{clean_repo}/statuses/{sha}"
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        }
+        payload = {
+            "state": state,
+            "description": description[:140],
+            "context": context,
+            "target_url": target_url or "",
+        }
+        try:
+            async with httpx.AsyncClient(timeout=20.0) as client:
+                resp = await client.post(url, json=payload, headers=headers)
+                self._check_rate_limit(resp)
+                if resp.status_code in (200, 201):
+                    return resp.json()
+                logger.error("GitHub set commit status failed: %s %s", resp.status_code, resp.text[:300])
+        except Exception as exc:
+            logger.error("Exception setting GitHub commit status: %s", exc)
+        return None
+
+    async def post_pr_review_comment(
+        self,
+        repo: str,
+        pull_number: int | str,
+        body: str,
+        event: str = "COMMENT",
+        installation_id: str | int | None = None,
+    ) -> dict[str, Any] | None:
+        """Post a PR review comment or request changes (event: 'COMMENT' | 'REQUEST_CHANGES' | 'APPROVE')."""
+        token = await self.get_effective_token(installation_id)
+        if not token:
+            logger.warning("No GitHub token configured for PR review comment.")
+            return None
+
+        clean_repo = repo.strip("/")
+        url = f"{_GITHUB_API}/repos/{clean_repo}/pulls/{pull_number}/reviews"
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        }
+        payload = {
+            "body": body,
+            "event": event,
+        }
+        try:
+            async with httpx.AsyncClient(timeout=20.0) as client:
+                resp = await client.post(url, json=payload, headers=headers)
+                self._check_rate_limit(resp)
+                if resp.status_code in (200, 201):
+                    return resp.json()
+                logger.warning("GitHub PR review endpoint returned %s; attempting issue comment fallback...", resp.status_code)
+                # Fallback to issue comment if review submission is rejected (e.g. 422 on self-review)
+                issue_url = f"{_GITHUB_API}/repos/{clean_repo}/issues/{pull_number}/comments"
+                issue_resp = await client.post(issue_url, json={"body": body}, headers=headers)
+                if issue_resp.status_code in (200, 201):
+                    return issue_resp.json()
+                logger.error("GitHub PR issue comment fallback failed: %s %s", issue_resp.status_code, issue_resp.text[:300])
+        except Exception as exc:
+            logger.error("Exception submitting GitHub PR review: %s", exc)
+        return None
 
     # ── Internal Helpers ──────────────────────────────────────
 

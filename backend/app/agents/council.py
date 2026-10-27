@@ -25,6 +25,8 @@ from app.agents.synthesis_agent import SynthesisResult, synthesize_recommendatio
 
 logger = logging.getLogger(__name__)
 
+COUNCIL_ENABLED: bool = True
+
 
 class CouncilVerdict(BaseModel):
     """Unified verdict returned by the Council of Agents."""
@@ -34,6 +36,7 @@ class CouncilVerdict(BaseModel):
     reasoning: str = Field("", description="Executive summary and justification.")
     human_summary: str = Field("", description="Manager-friendly plain text summary.")
     proposed_doc_update: str = Field("", description="Draft of updated official text.")
+    precedent_case: Optional[str] = Field(None, description="Precedent reference if applicable.")
     opinion: Optional[OpinionResult] = Field(None, description="Stage 1 First Opinion.")
     review: Optional[ReviewResult] = Field(None, description="Stage 2 Cross-Review.")
     synthesis: Optional[SynthesisResult] = Field(None, description="Stage 3 Consensus Synthesis.")
@@ -77,14 +80,14 @@ async def run_council(
             target_doc = docs_list[0]
 
     # If Council is disabled via configuration, return lightweight evaluation
-    if not settings.COUNCIL_ENABLED:
+    if not COUNCIL_ENABLED or not settings.COUNCIL_ENABLED:
         duration_ms = int((time.perf_counter() - start_time) * 1000)
         return CouncilVerdict(
             approved=True,
-            verdict="ALIGNED",
-            confidence=0.8,
-            reasoning="Council bypass (COUNCIL_ENABLED=False).",
-            human_summary="Council disabled; verified against default schema.",
+            verdict="DEGRADED_MODE",
+            confidence=0.5,
+            reasoning="DEGRADED_MODE: Autonomous council consensus disabled (COUNCIL_ENABLED=False).",
+            human_summary="DEGRADED_MODE: Autonomous council is currently disabled. Manual verification required.",
             duration_ms=duration_ms,
             stages_completed=0,
         )
@@ -106,26 +109,7 @@ async def run_council(
 
     # ── Stage 2: Cross-Review ─────────────────────────────────────────────────
     try:
-        history_list = ledger_history or [
-            {
-                "id": "DEC-2026-01",
-                "timestamp": "2026-09-12",
-                "topic": "BMS-48V",
-                "parameter": "Max Voltage Limit",
-                "old_value": "52 V",
-                "new_value": "54 V",
-                "status": "APPROVED",
-            },
-            {
-                "id": "DEC-2026-02",
-                "timestamp": "2026-10-01",
-                "topic": "COMPANY-OPS",
-                "parameter": "Refund Window",
-                "old_value": "15 days",
-                "new_value": "30 days",
-                "status": "APPROVED",
-            },
-        ]
+        history_list = ledger_history or []
         review = await cross_review(opinion, docs_list, history_list, text)
         stages_done += 1
     except Exception as exc:

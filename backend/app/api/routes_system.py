@@ -14,6 +14,7 @@ from pydantic import BaseModel
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.auth.security import AuthUser, Role, require_role
 from app.database.connection import get_db
 from app.database.models import (
     DecisionLedgerEntry,
@@ -422,13 +423,22 @@ def _validate_safe_select(raw_sql: str) -> tuple[bool, str, str]:
 
 
 @router.post("/sql", summary="Execute restricted read-only SQL query against Company Brain")
-async def execute_sql(body: SqlQueryRequest, db: AsyncSession = Depends(get_db)):
+@router.post("/query", summary="Execute restricted read-only SQL query against Company Brain (alias)")
+async def execute_sql(
+    body: SqlQueryRequest,
+    db: AsyncSession = Depends(get_db),
+    user: AuthUser = Depends(require_role(Role.VIEWER)),
+):
     """Runs restricted, allowlisted read-only SQL queries on decision_ledger, official_docs, and pending_approvals."""
     is_valid, safe_query, err_msg = _validate_safe_select(body.query)
     if not is_valid:
         return {"error": err_msg, "sql": body.query, "results": []}
 
     try:
+        try:
+            await db.execute(text("PRAGMA query_only = ON;"))
+        except Exception:
+            pass
         res = await db.execute(text(safe_query))
         rows = [dict(r._mapping) for r in res.fetchall()]
         for row in rows:
@@ -438,6 +448,11 @@ async def execute_sql(body: SqlQueryRequest, db: AsyncSession = Depends(get_db))
         return {"sql": safe_query, "count": len(rows), "results": rows}
     except Exception as exc:
         return {"error": f"Query execution failed: {exc}", "sql": safe_query, "results": []}
+    finally:
+        try:
+            await db.execute(text("PRAGMA query_only = OFF;"))
+        except Exception:
+            pass
 
 
 # ── Gemini API Key Configuration & Verification ─────────────────────────────
@@ -472,7 +487,10 @@ async def get_gemini_status():
 
 
 @router.post("/configure-gemini", summary="Validate, set, and persist Gemini API key")
-async def configure_gemini(body: GeminiConfigRequest):
+async def configure_gemini(
+    body: GeminiConfigRequest,
+    user: AuthUser = Depends(require_role(Role.ADMIN)),
+):
     import re
     import httpx
     from app.config import PROJECT_ROOT, get_settings

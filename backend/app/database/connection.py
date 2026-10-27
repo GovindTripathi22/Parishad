@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import (
     async_sessionmaker,
     create_async_engine,
 )
-from sqlalchemy import select
+from sqlalchemy import select, event
 
 from app.config import get_settings
 from app.database.models import (
@@ -32,6 +32,20 @@ engine = create_async_engine(
     echo=_settings.DATABASE_ECHO,
     future=True,
 )
+
+
+@event.listens_for(engine.sync_engine, "connect")
+def _set_sqlite_pragma(dbapi_connection, connection_record):
+    """Enforce Write-Ahead Logging (WAL) and busy timeout to eliminate concurrency locks."""
+    try:
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA journal_mode=WAL;")
+        cursor.execute("PRAGMA busy_timeout=5000;")
+        cursor.execute("PRAGMA synchronous=NORMAL;")
+        cursor.close()
+    except Exception as exc:
+        logger.debug("SQLite PRAGMA setup note: %s", exc)
+
 
 async_session_factory = async_sessionmaker(
     engine, class_=AsyncSession, expire_on_commit=False
@@ -72,6 +86,8 @@ async def init_db() -> None:
             p_cols = [row[1] for row in res_p.fetchall()]
             if "target_doc_version" not in p_cols:
                 await conn.execute(text("ALTER TABLE pending_approvals ADD COLUMN target_doc_version VARCHAR(32) DEFAULT 'v1.0'"))
+            if "submitter_id" not in p_cols:
+                await conn.execute(text("ALTER TABLE pending_approvals ADD COLUMN submitter_id VARCHAR(128) DEFAULT 'engineer_author'"))
         except Exception as exc:
             logger.warning("Column migration check notice: %s", exc)
 
