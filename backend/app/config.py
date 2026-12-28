@@ -11,7 +11,10 @@ from pydantic_settings import BaseSettings
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
-CANONICAL_DB_FILE = (PROJECT_ROOT / "parishad.db").as_posix()
+if os.getenv("VERCEL") or os.getenv("VERCEL_ENV") or os.getenv("AWS_LAMBDA_FUNCTION_NAME"):
+    CANONICAL_DB_FILE = "/tmp/parishad.db"
+else:
+    CANONICAL_DB_FILE = (PROJECT_ROOT / "parishad.db").as_posix()
 
 
 class Settings(BaseSettings):

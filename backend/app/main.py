@@ -133,8 +133,25 @@ async def root_health():
 # ---------------------------------------------------------------------------
 
 
+_db_ready = False
+
+
+async def _ensure_db_initialized() -> None:
+    """Ensure SQLite schema and seed data exist even in serverless cold starts."""
+    global _db_ready
+    if _db_ready:
+        return
+    try:
+        from app.database.connection import init_db
+        await init_db()
+        _db_ready = True
+    except Exception as exc:
+        logger.error("Lazy database initialisation failed: %s", exc)
+
+
 @app.middleware("http")
 async def request_logging_middleware(request: Request, call_next):  # type: ignore[no-untyped-def]
+    await _ensure_db_initialized()
     start = time.perf_counter()
     response = await call_next(request)
     elapsed_ms = (time.perf_counter() - start) * 1000
